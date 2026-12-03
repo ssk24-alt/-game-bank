@@ -1,0 +1,195 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ゲーム時間バンク</title>
+<style>
+:root{font:16px system-ui,sans-serif;color:#18251f;background:#edf3ee}
+body{margin:0}main{max-width:32rem;margin:auto;padding:1.25rem}
+h1{font-size:1.55rem}h2{font-size:1.15rem}section{background:#fff;border-radius:1rem;padding:1rem;margin:1rem 0}
+.balance{background:#184a39;color:#fff}.time{font-size:2.5rem;font-weight:750;font-variant-numeric:tabular-nums}
+label{display:block;margin:.65rem 0}input,select,button{box-sizing:border-box;font:inherit;border-radius:.55rem;padding:.65rem}
+input,select{width:100%;border:1px solid #738078;background:white}button{border:0;background:#184a39;color:white;margin:.25rem .25rem .25rem 0;min-height:44px}
+button:disabled{opacity:.5} .secondary{background:#48594f} #status{color:#873417;overflow-wrap:anywhere}
+</style>
+</head>
+<body><main>
+<h1>ゲーム時間バンク</h1>
+<form id="login">
+<label>メールアドレス<input name="email" type="email" autocomplete="username" required></label>
+<label>パスワード<input name="password" type="password" autocomplete="current-password" required></label>
+<button>ログイン</button>
+</form>
+<div id="account" hidden><span id="role"></span> <button class="secondary" id="logout">ログアウト</button></div>
+<p id="status" role="status"></p>
+<div id="app" hidden>
+<section class="balance"><h2>ゲーム時間の残高</h2><div class="time" id="balance"></div><p id="totals"></p></section>
+<section><h2>活動時間</h2>
+<form id="activity" hidden>
+<label>活動<select name="kind"><option>勉強</option><option>読書</option><option>お手伝い</option></select></label>
+<label>時間（分）<input name="minutes" type="number" min="1" max="1440" required inputmode="numeric"></label>
+<button>活動時間を申請</button>
+</form>
+<p id="activityStatus"></p>
+<div id="activityActions" hidden><button id="credit">承認</button><button class="secondary" id="rejectActivity">却下</button></div>
+</section>
+<section><h2>ゲーム</h2>
+<p id="gameStatus"></p>
+<button id="requestGame" hidden>ゲーム開始を申請</button>
+<div id="gameActions" hidden><button id="start">許可して開始</button><button class="secondary" id="rejectGame">却下</button></div>
+<button id="stop" hidden>ゲーム終了</button>
+</section></div>
+</main>
+<script type="module">
+import { initializeApp } from "https://www.gstatic.com/firebasejs/11.10.0/firebase-app.js";
+import { getAuth, onAuthStateChanged, signInWithEmailAndPassword, signOut } from "https://www.gstatic.com/firebasejs/11.10.0/firebase-auth.js";
+import { getFirestore, doc, onSnapshot, runTransaction, serverTimestamp } from "https://www.gstatic.com/firebasejs/11.10.0/firebase-firestore.js";
+
+const firebase = initializeApp({
+  apiKey: "AIzaSyDsf2OE7SGkxwxqPr5iCkZtO2guipEPUuA",
+  authDomain: "game-time-bank-6baa0.firebaseapp.com",
+  projectId: "game-time-bank-6baa0",
+  appId: "1:199460880034:web:6b235a5ce5be98a26d61fb"
+});
+const auth = getAuth(firebase);
+const db = getFirestore(firebase);
+const ref = doc(db, "gameBank", "state");
+const base = {earned:0, spent:0, budget:0, start:null, stop:null, activity:null, pending:false};
+const roles = new Map([
+  ["UxiSUVCEVmVi6P24cVe4zQiAACF3", "親①"],
+  ["bvthzc6IUWRlG62tn4S4bdwEGXD3", "親②"],
+  ["rQN1BEnFdZaAhnSSktPU7Sz3XXq1", "子ども"]
+]);
+const element = id => document.getElementById(id);
+let role, state, unsubscribe;
+let busy = false;
+const isParent = () => role === "親①" || role === "親②";
+function spentInSession(data, now = Date.now()) {
+  if (!data.start) return 0;
+  const end = data.stop?.toMillis() ?? now;
+  return Math.min(data.budget, Math.max(0, end - data.start.toMillis()));
+}
+function duration(ms) {
+  const seconds = Math.ceil(ms / 1000);
+  return Math.floor(seconds / 60) + "分 " + seconds % 60 + "秒";
+}
+function render() {
+  if (!state) return;
+  const consumed = state.spent + spentInSession(state);
+  const balance = state.earned - consumed;
+  const playing = state.start && !state.stop && spentInSession(state) < state.budget;
+  element("balance").textContent = duration(balance);
+  element("totals").textContent = "獲得 " + duration(state.earned) + " ／ 使用 " + duration(consumed);
+  element("activity").hidden = isParent() || !!state.activity;
+  element("activityStatus").textContent = state.activity ?
+    state.activity.kind + " " + state.activity.minutes + "分・承認待ち" : "承認待ちの活動はありません";
+  element("activityActions").hidden = !isParent() || !state.activity;
+  element("gameStatus").textContent = playing ? "タイマー作動中" :
+    state.pending ? "開始の許可待ち" : "タイマー停止中";
+  element("requestGame").hidden = isParent() || !!playing || state.pending || balance <= 0;
+  element("gameActions").hidden = !isParent() || !state.pending;
+  element("stop").hidden = !playing;
+}
+async function action(work) {
+  if (busy) return;
+  busy = true;
+  element("status").textContent = "";
+  try {
+    await work();
+  } catch (error) {
+    const messages = {
+      "auth/invalid-credential": "メールアドレスとパスワードをご確認ください。",
+      "permission-denied": "操作を保存できませんでした。画面を更新して、現在の状態をご確認ください。",
+      "unavailable": "接続できませんでした。通信状況をご確認ください。"
+    };
+    element("status").textContent = messages[error.code] ??
+      (error.code ? "処理できませんでした（" + error.code + "）。" : error.message);
+  } finally {
+    busy = false;
+  }
+}
+function update(patch) {
+  return action(() => runTransaction(db, async tx => {
+    const snap = await tx.get(ref);
+    if (!snap.exists()) throw new Error("先に親のアカウントでログインしてください。");
+    tx.update(ref, patch(snap.data()));
+  }));
+}
+element("login").onsubmit = event => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const values = new FormData(form);
+  action(async () => {
+    await signInWithEmailAndPassword(auth, values.get("email").trim(), values.get("password"));
+    form.reset();
+  });
+};
+element("logout").onclick = () => action(() => signOut(auth));
+onAuthStateChanged(auth, user => {
+  unsubscribe?.();
+  role = roles.get(user?.uid);
+  state = null;
+  element("login").hidden = !!user;
+  element("account").hidden = !user;
+  element("app").hidden = true;
+  element("status").textContent = "";
+  element("role").textContent = role ?? "";
+  if (!user) return;
+  if (!role) {
+    element("status").textContent = "このアカウントは登録されていません。";
+    return;
+  }
+  unsubscribe = onSnapshot(ref, async snap => {
+    if (!snap.exists()) {
+      if (!isParent()) {
+        element("status").textContent = "初回は親のアカウントでログインしてください。";
+        return;
+      }
+      try {
+        await runTransaction(db, async tx => {
+          if (!(await tx.get(ref)).exists()) tx.set(ref, base);
+        });
+      } catch (error) {
+        element("status").textContent = "初期設定を保存できませんでした（" + error.code + "）。";
+      }
+      return;
+    }
+    if (snap.metadata.hasPendingWrites) return;
+    state = snap.data();
+    element("app").hidden = false;
+    render();
+  }, error => {
+    element("status").textContent = "データを読み込めませんでした（" + error.code + "）。";
+  });
+});
+element("activity").onsubmit = event => {
+  event.preventDefault();
+  const values = new FormData(event.currentTarget);
+  update(data => {
+    if (data.activity) throw new Error("承認待ちの活動があります。");
+    return {activity:{kind:values.get("kind"), minutes:Number(values.get("minutes"))}};
+  });
+};
+function decideActivity(approve) {
+  update(data => {
+    const expected = state?.activity;
+    if (!data.activity || !expected || data.activity.kind !== expected.kind ||
+        data.activity.minutes !== expected.minutes) throw new Error("申請内容が更新されました。");
+    return {activity:null, earned:data.earned + (approve ? data.activity.minutes * 60000 : 0)};
+  });
+}
+element("credit").onclick = () => decideActivity(true);
+element("rejectActivity").onclick = () => decideActivity(false);
+element("requestGame").onclick = () => update(() => ({pending:true}));
+element("rejectGame").onclick = () => update(() => ({pending:false}));
+element("start").onclick = () => update(data => {
+  if (!data.pending) throw new Error("開始申請が更新されました。");
+  const spent = data.spent + spentInSession(data);
+  return {pending:false, start:serverTimestamp(), stop:null, spent, budget:data.earned - spent};
+});
+element("stop").onclick = () => update(() => ({stop:serverTimestamp()}));
+setInterval(render, 250);
+</script>
+</body>
+</html>
